@@ -680,18 +680,53 @@ def _enabled_mcp_servers(config: Optional[dict[str, Any]]) -> list[str]:
 
 
 def _git(cwd: Path, *args: str) -> str:
+    # MOONDIAN PATCH (upstream-worthy): two Windows bugs in the original
+    # ``subprocess.run(..., capture_output=True, text=True, timeout=...)``:
+    #   1. Git-for-Windows ``cmd\git.exe`` is a launcher that spawns the real
+    #      git as a *child*. When the timeout fires, CPython kills only the
+    #      launcher; the real git inherits the stdout/stderr pipe handles, so
+    #      run()'s mandatory second communicate() blocks forever waiting for
+    #      EOF. This froze the whole agent turn inside system-prompt build
+    #      (ACP prompt hangs with zero output; the LLM call is never made).
+    #      Fix: kill the whole process *tree* (taskkill /T) and never block
+    #      without a timeout afterwards.
+    #   2. ``text=True`` decodes with the locale codec (GBK on zh-CN Windows);
+    #      UTF-8 git output (Chinese commit messages/paths) crashes the reader
+    #      thread with UnicodeDecodeError. Fix: explicit utf-8 + replace.
     _popen_kwargs = {"creationflags": windows_hide_flags()} if IS_WINDOWS else {}
     try:
-        out = subprocess.run(
+        proc = subprocess.Popen(
             ["git", "-C", str(cwd), *args],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             text=True,
-            timeout=_GIT_TIMEOUT,
+            encoding="utf-8",
+            errors="replace",
             **_popen_kwargs,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
-    return out.stdout.strip() if out.returncode == 0 else ""
+    try:
+        stdout, _ = proc.communicate(timeout=_GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            if IS_WINDOWS:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=windows_hide_flags(),
+                )
+            else:
+                proc.kill()
+            proc.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return stdout.strip() if proc.returncode == 0 and stdout else ""
 
 
 def _parse_status(porcelain: str) -> tuple[dict[str, str], dict[str, int]]:
